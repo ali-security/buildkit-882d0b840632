@@ -9,28 +9,25 @@ permissions:
   contents: read
 
 on:
-  schedule:
-    - cron: '0 10 * * *'
   workflow_dispatch:
-  push:
-    branches:
-      - 'master'
-      - 'v[0-9]+.[0-9]+'
-  pull_request:
-    paths-ignore:
-      - 'README.md'
-      - 'docs/**'
-      - 'frontend/dockerfile/docs/**'
+    inputs:
+      test-filter:
+        description: 'Space-separated top-level Go test names to run (empty runs the full suite)'
+        required: false
+        type: string
+        default: ''
 
 env:
   GO_VERSION: "1.25"
   SETUP_BUILDX_VERSION: "edge"
   SETUP_BUILDKIT_IMAGE: "moby/buildkit:latest"
   DESTDIR: "./bin"
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
 
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +72,7 @@ jobs:
 
   test-windows-amd64:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
     needs:
       - build
     env:
@@ -112,6 +110,20 @@ jobs:
             worker: containerd
             pkg: ./...
             skip-integration-tests: 1
+          - os: macos-latest
+            pkg: ./...
+            skip-integration-tests: 1
+            # The cache/, cache/contenthash, source/http and source/git tests below read snapshots through
+            # snapshot.LocalMounter, and buildkit's vendored containerd has no darwin mount implementation
+            # (core/mount/mount_darwin.go returns ErrNotImplemented). TestFetchAnnotatedTagAfterClone* and TestCredentialRedaction run
+            # git through the umask-git re-exec of the test binary, which the source/git test binary never
+            # registers (no reexec.Init), so the child re-runs the test suite instead of git.
+            # All of them run on Linux in buildkit.yml.
+            skip-tests: '^(TestMergeOp|TestDiffOp|TestSnapshotExtract|TestChecksum(BasicFile|Hardlinks|IncludeDoubleStar|IncludeExclude|IncludeSymlink|NonLexicalSymlinks|SymlinkNoParentScan|WildcardOrFilter)|TestNeedScanChecksumRegression|TestPersistence|TestSymlink(AbsDirSuffix|InPathScan|NeedsScan|ThroughParent|sNoFollow)|TestHTTP(Source|Checksum|DefaultName)|TestFetchBy\w+|TestFetchUn(referenced|advertised)\w+|TestMultiple(Repos|TagAccess)\w*|TestRepeatedFetch\w+|TestSubdir\w*|TestSubmoduleSubdir\w+|TestFetchAnnotatedTagAfterClone\w+|TestCredentialRedaction)$'
+            # worker/containerd's TestMain starts a registry mirror, which needs the registry binary the
+            # Windows legs get from the bake build; its only test is TestContainerdWorkerIntegration,
+            # which SKIP_INTEGRATION_TESTS=1 skips on this leg.
+            exclude-pkg: 'github.com/moby/buildkit/worker/containerd'
     steps:
       -
         name: Prepare
@@ -144,40 +156,48 @@ jobs:
           cache: false
       -
         name: Download artifacts
+        if: runner.os == 'Windows'
         uses: actions/download-artifact@v5
         with:
           name: buildkit-windows-amd64
           path: ${{ github.workspace }}\bin
       -
         name: Add bin folder to Path
+        if: runner.os == 'Windows'
         run: |
           echo "${{ github.workspace }}\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      -
+        name: Install gotestsum
+        if: runner.os == 'macOS'
+        run: |
+          go install gotest.tools/gotestsum@v1.9.0
+          echo "$(go env GOPATH)/bin" >> $GITHUB_PATH
       -
         name: Test
         env:
           TMPDIR: ${{ runner.temp }}
           SKIP_INTEGRATION_TESTS: ${{ matrix.skip-integration-tests }}
+          TEST_SKIP: ${{ matrix.skip-tests }}
+          TEST_EXCLUDE_PKG: ${{ matrix.exclude-pkg }}
         run: |
           mkdir -p ./bin/testreports
+          testPkgs="${{ env.TESTPKG }}"
+          if [ -n "$TEST_EXCLUDE_PKG" ]; then
+            testPkgs="$(go list -mod=vendor ${testPkgs} | grep -vxF "$TEST_EXCLUDE_PKG" | tr '\n' ' ')"
+          fi
+          testRun=""
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            testRun="-run=^($(echo "${{ inputs.test-filter }}" | tr ' ' '|'))\$"
+          fi
           gotestsum \
             --jsonfile="./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json" \
             --junitfile="./bin/testreports/junit-report-${{ env.TEST_REPORT_NAME }}.xml" \
-            --packages="${{ env.TESTPKG }}" \
+            --packages="${testPkgs}" \
             -- \
               "-mod=vendor" \
               "-coverprofile" "./bin/testreports/coverage-${{ env.TEST_REPORT_NAME }}.txt" \
-              "-covermode" "atomic" ${{ env.TESTFLAGS }}
+              "-covermode" "atomic" ${{ env.TESTFLAGS }} ${testRun:+"$testRun"} ${TEST_SKIP:+"-skip=$TEST_SKIP"}
         shell: bash
-      -
-        name: Send to Codecov
-        if: always()
-        uses: codecov/codecov-action@v5
-        with:
-          directory: ./bin/testreports
-          env_vars: RUNNER_OS
-          flags: unit
-          disable_file_fixes: true
-          token: ${{ secrets.CODECOV_TOKEN }}  # used to upload coverage reports: https://github.com/moby/buildkit/pull/4660#issue-2142122533
       -
         name: Generate annotations
         if: always()
@@ -196,9 +216,138 @@ jobs:
         name: Dump context
         if: failure()
         uses: crazy-max/ghaction-dump-context@v2
+      -
+        name: Report skipped tests
+        if: always() && matrix.skip-tests != ''
+        env:
+          TEST_SKIP: ${{ matrix.skip-tests }}
+          TEST_EXCLUDE_PKG: ${{ matrix.exclude-pkg }}
+        run: |
+          echo "Tests excluded on ${{ matrix.os }} (go test -skip), one line per test with its reason:"
+          for p in ./cache ./cache/contenthash ./source/http ./source/git; do
+            go test -mod=vendor -list "${TEST_SKIP}" "$p" | awk -v p="${p#./}" '/^Test/ {
+              r = "reads a snapshot through snapshot.LocalMounter; containerd has no darwin mount implementation (ErrNotImplemented)"
+              if ($0 ~ /^(TestFetchAnnotatedTagAfterClone|TestCredentialRedaction)/) r = "runs git via the umask-git re-exec of the test binary, which the source/git test binary does not register on darwin"
+              print "SKIPPED: " p " " $0 " -- " r }'
+          done
+          echo "EXCLUDED PACKAGE: ${TEST_EXCLUDE_PKG} -- TestMain needs the registry binary; its only test (TestContainerdWorkerIntegration) is an integration test skipped on this leg by SKIP_INTEGRATION_TESTS=1"
+        shell: bash
+      -
+        name: Test summary and skip report
+        if: always()
+        shell: python
+        run: |
+          import collections, glob, json, os, platform, re, sys
+
+          sys.stdout.reconfigure(errors="replace")
+
+          status, output = {}, collections.defaultdict(list)
+          for path in glob.glob(os.path.join("bin", "testreports", "go-test-report*.json")):
+              with open(path, encoding="utf-8", errors="replace") as fh:
+                  for line in fh:
+                      try:
+                          ev = json.loads(line)
+                      except ValueError:
+                          continue
+                      test = ev.get("Test")
+                      if not test:
+                          continue
+                      key = (ev.get("Package", ""), test)
+                      if ev.get("Action") == "output":
+                          output[key].append(ev.get("Output", ""))
+                      elif ev.get("Action") in ("pass", "fail", "skip"):
+                          status[key] = ev["Action"]
+
+          RUNNER_OS = platform.system().lower()
+          SILENT = re.compile(r"if (.+?) \{[^\n]*\n(?:\s*//[^\n]*\n)*\s*t\.Skip(?:Now)?\(\)")
+          LOC = re.compile(r"^(\w[\w.]*_test\.go:\d+|run\.go:\d+|\w[\w.]*\.go:\d+): ?(.*)$")
+          COND_REASON = [
+              ('BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS', "opt-in network test: BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS is set only by upstream's Linux integration-tests image (Dockerfile ENV), not on the Windows/macOS legs of upstream's test-os.yml"),
+              ('sb.Rootless() && sb.Value("netmode") == defaultNetwork', "rootless workers always run with the host network, so the default-network variant does not apply (docs/rootless.md known limitations)"),
+              ('sb.Rootless()', "needs a rootful worker; this is a rootless worker"),
+              ('cdAddress == ""', "needs a containerd address; only containerd workers provide one"),
+          ]
+
+
+          def func_body(d, fn):
+              for f in glob.glob(os.path.join(d, "*_test.go")):
+                  src = open(f, encoding="utf-8", errors="replace").read()
+                  m = re.search(r"^func " + re.escape(fn) + r"\(.*?^\}", src, re.S | re.M)
+                  if m:
+                      return m.group(0)
+              return ""
+
+
+          def explain_conds(conds):
+              out = []
+              for c in conds:
+                  for needle, why in COND_REASON:
+                      if needle in c:
+                          if why not in out:
+                              out.append(why)
+                          break
+                  else:
+                      out.append("upstream condition `%s`" % c)
+              if RUNNER_OS == "linux" and len(out) > 1:
+                  # the Linux integration-tests image sets BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS=1
+                  out = [o for o in out if not o.startswith("opt-in network test")]
+              return "; or ".join(out)
+
+
+          def silent_reason(pkg, test):
+              parts = test.split("/")
+              name = next((p for p in reversed(parts[1:]) if p.startswith("Test")), parts[0])
+              fn = name[0].lower() + name[1:] if len(parts) > 1 else name
+              d = pkg.replace("github.com/moby/buildkit", ".", 1)
+              body = func_body(d, fn)
+              conds = SILENT.findall(body)
+              if not conds:
+                  for helper in re.findall(r"^\s*(\w+)\(t, sb\b", body, re.M):
+                      conds = SILENT.findall(func_body(d, helper))
+                      if conds:
+                          break
+              if conds:
+                  return "upstream t.SkipNow() without a message: " + explain_conds(conds)
+              return "upstream t.Skip()/t.SkipNow() without a message"
+
+
+          def skip_reason(pkg, test, lines):
+              locs = [LOC.match(l) for l in lines]
+              locs = [m for m in locs if m]
+              if not locs:
+                  return silent_reason(pkg, test)
+              loc, msg = locs[-1].group(1), locs[-1].group(2).strip()
+              if loc.startswith("dockerfile_test.go") and not msg and "frontend=client" in test:
+                  return "frontend=client: clientFrontend.RequiresBuildctl calls t.Skip() because the test drives the buildctl CLI, which the client frontend cannot use"
+              m = re.match(r"Skipped on (\w+)$", msg)
+              if loc.startswith("run.go") and m:
+                  goos = m.group(1)
+                  if goos == RUNNER_OS:
+                      return "integration.SkipOnPlatform(t, \"%s\"): upstream marks the test unsupported on %s" % (goos, goos)
+                  return "integration.SkipOnPlatform(t, \"!%s\"): upstream marks the test %s-only (runner is %s)" % (goos, goos, RUNNER_OS)
+              if not msg:
+                  return silent_reason(pkg, test)
+              return "%s: %s" % (loc, msg)
+
+
+          by_reason = collections.defaultdict(list)
+          for key, st in status.items():
+              if st != "skip":
+                  continue
+              lines = [l.strip() for l in output[key] if l.strip()]
+              lines = [l for l in lines if not re.match(r"^(=== (RUN|PAUSE|CONT|NAME)|--- SKIP)", l)]
+              by_reason[skip_reason(key[0], key[1], lines)].append(key[0].replace("github.com/moby/buildkit/", "") + " " + key[1])
+
+          counts = collections.Counter(status.values())
+          print("SKIPPED TESTS, one line per reason:")
+          for reason, tests in sorted(by_reason.items()):
+              print("SKIPPED (%d) -- %s: %s" % (len(tests), reason, ", ".join(sorted(tests))))
+          print("TEST SUMMARY: %d tests, %d passed, %d skipped, %d failed" % (
+              sum(counts.values()), counts["pass"], counts["skip"], counts["fail"]))
 
   test-freebsd-amd64:
     runs-on: ubuntu-22.04
+    timeout-minutes: 50
     needs:
       - build
     env:
@@ -233,6 +382,10 @@ jobs:
           sudo apt-get install -y libvirt-dev libvirt-daemon libvirt-daemon-system vagrant vagrant-libvirt ruby-libvirt
           sudo systemctl enable --now libvirtd
           sudo chmod a+rw /var/run/libvirt/libvirt-sock
+          vagrant plugin install fog-core --plugin-version 2.6.0
+          vagrant plugin install fog-json --plugin-version 1.2.0
+          vagrant plugin install multi_json --plugin-version 1.17.0
+          vagrant plugin install fog-libvirt --plugin-version 0.13.2
           vagrant plugin install vagrant-libvirt
           vagrant --version
       -
@@ -261,6 +414,7 @@ jobs:
 
   sandbox-build:
     if: ${{ github.repository == 'moby/buildkit' }}
+    timeout-minutes: 40
     runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false

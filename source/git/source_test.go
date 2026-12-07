@@ -1277,8 +1277,9 @@ func runShell(t *testing.T, dir string, cmds ...string) {
 		}
 		cmd.Dir = dir
 		// cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		require.NoErrorf(t, cmd.Run(), "error running %v", args)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		require.NoErrorf(t, cmd.Run(), "error running %v: %s", args, stderr.String())
 	}
 }
 
